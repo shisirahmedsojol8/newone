@@ -1,0 +1,330 @@
+name: RDP - Universal Python Bot Ready
+
+# ============================================================
+#  Skill2Cash - RDP + Full Python Stack (no repo files)
+#  Powered by: Skill2Cash
+#  Learn >> Apply >>> Earn
+#  You may customize this script, but please retain credit.
+# ============================================================
+#
+#  WHAT THIS DOES
+#   - Opens RDP (3389) + dashboard port 8500
+#   - Creates/updates the RDPUser account
+#   - Installs Python 3.11 system-wide (all users)
+#   - Installs the full library stack + Playwright Chromium
+#   - Joins Tailscale, prints connection info
+#   - Keeps the session alive for ~6 hours
+#
+#  WHAT THIS DOES NOT DO
+#   - It never clones the repository and never copies any
+#     file from GitHub into the machine. Python only.
+# ============================================================
+
+on:
+  workflow_dispatch:
+
+# No repository content is read, so nothing from GitHub can be
+# pulled in or uploaded anywhere.
+permissions:
+  contents: read
+
+jobs:
+  rdp-session:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      CHROME_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+      PY_SYS: 'C:\Python311\python.exe'
+
+    steps:
+      # ----------------------------------------------------------
+      # 1. RDP + dashboard port
+      # ----------------------------------------------------------
+      - name: 1. Enable RDP and dashboard port
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 0 -Force
+
+          foreach ($r in @('RDP-FB','FB-Dashboard')) {
+            netsh advfirewall firewall delete rule name=$r | Out-Null
+          }
+          netsh advfirewall firewall add rule name='RDP-FB' dir=in action=allow protocol=TCP localport=3389 | Out-Null
+          netsh advfirewall firewall add rule name='FB-Dashboard' dir=in action=allow protocol=TCP localport=8500 | Out-Null
+
+          Restart-Service -Name TermService -Force
+          Write-Host '[OK] RDP 3389 + dashboard 8500 opened'
+
+      # ----------------------------------------------------------
+      # 2. RDP user
+      # ----------------------------------------------------------
+      - name: 2. Create or update RDP user
+        shell: powershell
+        run: |
+          $password = '${{ secrets.RDP_PASSWORD }}'
+          if ([string]::IsNullOrWhiteSpace($password)) { $password = 'FBLoader@2026!' }
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+
+          $user = Get-LocalUser -Name 'RDPUser' -ErrorAction SilentlyContinue
+          if (-not $user) {
+            New-LocalUser -Name 'RDPUser' -Password $secure -AccountNeverExpires -PasswordNeverExpires -ErrorAction Stop
+            Write-Host '[OK] RDPUser created'
+          } else {
+            Set-LocalUser -Name 'RDPUser' -Password $secure
+            Write-Host '[OK] RDPUser password updated'
+          }
+
+          foreach ($g in @('Administrators','Remote Desktop Users')) {
+            $members = Get-LocalGroupMember -Group $g -ErrorAction SilentlyContinue
+            if (-not ($members | Where-Object { $_.Name -like '*RDPUser' })) {
+              Add-LocalGroupMember -Group $g -Member 'RDPUser' -ErrorAction SilentlyContinue
+            }
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password"
+          Write-Host '[OK] RDPUser ready (Administrators + Remote Desktop Users)'
+
+      # ----------------------------------------------------------
+      # 3. Chrome (real browser for headed mode)
+      # ----------------------------------------------------------
+      - name: 3. Ensure Google Chrome
+        shell: powershell
+        run: |
+          $chrome = $env:CHROME_PATH
+          if (Test-Path $chrome) {
+            $v = (Get-Item $chrome).VersionInfo.ProductVersion
+            Write-Host "[OK] Chrome $v found"
+          } else {
+            Write-Host '[WARN] Chrome missing - installing'
+            $ok = $false
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id Google.Chrome -e --silent --accept-package-agreements --accept-source-agreements
+              $ok = Test-Path $chrome
+            }
+            if (-not $ok) {
+              $setup = "$env:TEMP\chrome_installer.exe"
+              Invoke-WebRequest 'https://dl.google.com/chrome/install/latest/chrome_installer.exe' -OutFile $setup -UseBasicParsing
+              Start-Process $setup -ArgumentList '/silent','/install' -Wait
+              Remove-Item $setup -Force -ErrorAction SilentlyContinue
+            }
+          }
+          if (Test-Path $chrome) { Add-Content -Path $env:GITHUB_ENV -Value "CHROME_OK=1" }
+          Write-Host '[OK] Chrome step complete'
+
+      # ----------------------------------------------------------
+      # 4. Python 3.11 system-wide + FULL library stack
+      #    (no repository files are read at any point)
+      # ----------------------------------------------------------
+      - name: 4. Install Python 3.11 and full library stack
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $py = $env:PY_SYS
+
+          if (-not (Test-Path $py)) {
+            Write-Host '[SETUP] Installing Python 3.11 system-wide...'
+            $msi = "$env:TEMP\python-3.11.9-amd64.exe"
+            Invoke-WebRequest 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe' -OutFile $msi -UseBasicParsing
+            Start-Process $msi -ArgumentList '/quiet','InstallAllUsers=1','PrependPath=1','Include_test=0','Include_launcher=1','Include_pip=1' -Wait
+            Remove-Item $msi -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not (Test-Path $py)) {
+            $cmd = Get-Command python -ErrorAction SilentlyContinue
+            if ($cmd) { $py = $cmd.Source }
+          }
+          if (-not (Test-Path $py)) { Write-Error '[ERROR] Python not found after install'; exit 1 }
+          Write-Host "[OK] Python: $py"
+          & $py --version
+          Add-Content -Path $env:GITHUB_ENV -Value "PY_SYS=$py"
+
+          Write-Host '[SETUP] Upgrading pip / setuptools / wheel'
+          & $py -m pip install --upgrade pip setuptools wheel --disable-pip-version-check --no-input -q
+
+          $core = @(
+            'flask','flask-socketio','python-socketio','openpyxl','playwright',
+            'psutil','requests','rsa','pyaes','python-dotenv','pyyaml'
+          )
+          $advanced = @(
+            'beautifulsoup4','lxml','httpx','aiohttp','websockets','websocket-client',
+            'pillow','pycryptodome','python-dateutil','tenacity','fake-useragent',
+            'selenium','curl-cffi','undetected-chromedriver','numpy','pandas',
+            'tqdm','colorama','cryptography','pywin32','pyautogui','pyperclip',
+            'screeninfo','orjson','aiofiles','faker','requests-toolbelt','brotli',
+            'pytz','tzlocal','pyotp','rich','tabulate','humanize','pytest'
+          )
+
+          Write-Host '[SETUP] Installing CORE stack'
+          & $py -m pip install --disable-pip-version-check --no-input -q --no-warn-script-location @core
+
+          Write-Host '[SETUP] Installing ADVANCED stack'
+          & $py -m pip install --disable-pip-version-check --no-input -q --no-warn-script-location @advanced
+
+          Write-Host '[OK] All libraries installed'
+          & $py -m pip list --format=columns | Out-String | Write-Host
+
+      # ----------------------------------------------------------
+      # 5. Playwright browsers + sanity check
+      # ----------------------------------------------------------
+      - name: 5. Playwright Chromium and sanity check
+        shell: powershell
+        run: |
+          $py = $env:PY_SYS
+          if (-not (Test-Path $py)) { $py = (Get-Command python).Source }
+
+          Write-Host '[SETUP] Playwright Chromium (fallback for real Chrome)'
+          & $py -m playwright install chromium
+          if ($LASTEXITCODE -ne 0) { Write-Host '[WARN] Playwright browser install reported an issue' }
+
+          $lines = @(
+            'import importlib',
+            'core = ["flask","socketio","playwright","psutil","requests","rsa","pyaes","openpyxl","yaml","dotenv"]',
+            'extra = ["bs4","lxml","httpx","aiohttp","websockets","PIL","Crypto","dateutil","tenacity","selenium","numpy","pandas","tqdm","cryptography","fake_useragent","curl_cffi","pyautogui","pyperclip","pytz","rich"]',
+            'def check(names):',
+            '    bad = []',
+            '    for m in names:',
+            '        try:',
+            '            importlib.import_module(m)',
+            '        except Exception as e:',
+            "            bad.append(m)",
+            '    return bad',
+            'bad_core = check(core)',
+            'bad_extra = check(extra)',
+            "print('[OK] core stack complete' if not bad_core else '[FAIL] core missing: ' + ', '.join(bad_core))",
+            "print('[OK] extra stack complete' if not bad_extra else '[WARN] extra missing: ' + ', '.join(bad_extra))",
+            'raise SystemExit(1 if bad_core else 0)'
+          )
+          $tmp = "$env:TEMP\stack_check.py"
+          Set-Content -Path $tmp -Value $lines -Encoding UTF8
+          & $py $tmp
+          if ($LASTEXITCODE -ne 0) { Write-Error '[ERROR] Core library stack incomplete'; exit 1 }
+          Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+          Write-Host '[OK] Python stack verified'
+
+      # ----------------------------------------------------------
+      # 6. Desktop helper for the RDP user
+      # ----------------------------------------------------------
+      - name: 6. Desktop helper
+        shell: powershell
+        run: |
+          $userProfile = (Get-ChildItem 'C:\Users' -Directory | Where-Object { $_.Name -like 'RDPUser*' } | Select-Object -First 1)
+          $desktop = if ($userProfile) { Join-Path $userProfile.FullName 'Desktop' } else { 'C:\Users\Public\Desktop' }
+          if (-not (Test-Path $desktop)) { New-Item -ItemType Directory -Path $desktop -Force | Out-Null }
+
+          $bat = @(
+            '@echo off',
+            'title Python Ready',
+            'color 0A',
+            'echo.',
+            'echo  ========================================',
+            'echo    PYTHON 3.11 + FULL STACK READY',
+            'echo  ========================================',
+            'echo.',
+            'echo   No files were taken from GitHub.',
+            'echo   Write or copy your bot script here, then run it:',
+            'echo     python your_script.py',
+            'echo.',
+            'python --version',
+            'pip list --format=columns',
+            'pause'
+          )
+          Set-Content -Path (Join-Path $desktop 'PYTHON_READY.bat') -Value $bat -Encoding ASCII
+          Write-Host "[OK] PYTHON_READY.bat created in $desktop"
+
+          icacls $desktop /grant 'RDPUser:(OI)(CI)F' /T /Q 2>$null | Out-Null
+          Write-Host '[OK] Desktop permissions granted'
+
+      # ----------------------------------------------------------
+      # 7. Tailscale install
+      # ----------------------------------------------------------
+      - name: 7. Install Tailscale
+        shell: powershell
+        run: |
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi -UseBasicParsing
+          Start-Process msiexec.exe -ArgumentList '/i',"`"$msi`"",'/quiet','/norestart' -Wait
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
+          Write-Host '[OK] Tailscale installed'
+
+      # ----------------------------------------------------------
+      # 8. Tailscale connect
+      # ----------------------------------------------------------
+      - name: 8. Connect Tailscale
+        shell: powershell
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $ts)) { Write-Error '[ERROR] tailscale.exe not found'; exit 1 }
+
+          $key = '${{ secrets.TAILSCALE_AUTH_KEY }}'
+          if ([string]::IsNullOrWhiteSpace($key)) {
+            Write-Host '[WARN] TAILSCALE_AUTH_KEY secret is empty - skipping Tailscale join.'
+            Write-Host '[WARN] Add the secret, or connect with another tunnel, then re-run.'
+            Add-Content -Path $env:GITHUB_ENV -Value 'TAILSCALE_IP='
+            exit 0
+          }
+
+          & $ts up --authkey=$key --hostname='fb-loader-rdp' --accept-routes
+
+          $ip = $null
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 3
+            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+          }
+          if (-not $ip) { Write-Error '[ERROR] Tailscale IP not found'; exit 1 }
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip"
+          Write-Host "[OK] Tailscale connected: $ip"
+
+      # ----------------------------------------------------------
+      # 9. Verify RDP
+      # ----------------------------------------------------------
+      - name: 9. Verify RDP port
+        shell: powershell
+        run: |
+          $target = $env:TAILSCALE_IP
+          if ([string]::IsNullOrWhiteSpace($target)) { $target = '127.0.0.1' }
+          $test = Test-NetConnection -ComputerName $target -Port 3389 -WarningAction SilentlyContinue
+          if (-not $test.TcpTestSucceeded) { Write-Error "[ERROR] RDP 3389 unreachable on $target"; exit 1 }
+          Write-Host "[OK] RDP reachable on $target`:3389"
+
+      # ----------------------------------------------------------
+      # 10. Connection info
+      # ----------------------------------------------------------
+      - name: 10. Connection info
+        shell: powershell
+        run: |
+          Write-Host ''
+          Write-Host '+===============================================+'
+          Write-Host '|   UNIVERSAL PYTHON RDP - READY TO USE          |'
+          Write-Host '+===============================================+'
+          Write-Host "|  Tailscale IP : $env:TAILSCALE_IP"
+          Write-Host '|  Username     : RDPUser'
+          Write-Host "|  Password     : $env:RDP_PASS"
+          Write-Host '|  RDP port     : 3389'
+          Write-Host '|  Dashboard    : http://localhost:8500'
+          Write-Host '|  Session      : ~6 hours, no auto-restart'
+          Write-Host '+===============================================+'
+          Write-Host '|  Python 3.11 + full library stack installed'
+          Write-Host '|  Playwright Chromium installed (fallback)'
+          Write-Host '|  NO files were cloned or uploaded from GitHub'
+          Write-Host '+===============================================+'
+
+      # ----------------------------------------------------------
+      # 11. Keep alive
+      # ----------------------------------------------------------
+      - name: 11. Keep alive
+        shell: powershell
+        run: |
+          $total   = 21000
+          $tick    = 600
+          $elapsed = 0
+          Write-Host '[TIMER] Session alive. No auto-restart.'
+          while ($elapsed -lt $total) {
+            Start-Sleep -Seconds $tick
+            $elapsed += $tick
+            $left = $total - $elapsed
+            if ($left -lt 0) { $left = 0 }
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] alive | $([math]::Floor($left/3600))h $([math]::Floor(($left%3600)/60))m left"
+          }
+          Write-Host '[DONE] Session finished. Re-run from the Actions tab when needed.'
